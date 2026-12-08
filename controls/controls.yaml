@@ -1,0 +1,394 @@
+# Payment system security controls.
+# Fields: id, title, severity (critical|high|medium|low), scope (card|wallet|any),
+# rationale, implement, verify, refs (optional).
+version: 1
+controls:
+  # Architecture and scope
+  - id: ARC-01
+    title: 'Keep card data out of your systems where you can'
+    severity: critical
+    scope: card
+    rationale: 'Every system that stores, processes or transmits PAN is in PCI scope, along with everything that can reach it. Hosted fields, redirects and provider tokenization shrink that scope more than any control you add later.'
+    implement: 'Use the provider hosted payment page, iframe fields or mobile SDK so the PAN goes from the customer device straight to the provider. Your backend receives a token, never the PAN.'
+    verify: 'Submit a test card through checkout with request logging on at the load balancer and app tier. Search those logs and the database for the full test PAN. Zero hits.'
+    refs: ['PCI DSS v4.0.1 Req 12.5.2']
+  - id: ARC-02
+    title: 'Document the cardholder data flow and scope every year'
+    severity: high
+    scope: card
+    rationale: 'Scope drifts. A new support tool, a log pipeline or a data warehouse export quietly pulls PAN into systems nobody reviewed.'
+    implement: 'Keep a data flow diagram that shows every hop for account data, including third parties. Review it at least yearly and on every significant change.'
+    verify: 'The diagram has a review date within 12 months. Pick two recent changes from the change log and confirm the diagram reflects them.'
+    refs: ['PCI DSS v4.0.1 Req 1.2.4, 12.5.2']
+  - id: ARC-03
+    title: 'Segment the payment zone from the rest of the network'
+    severity: high
+    scope: any
+    rationale: 'Without segmentation the whole corporate network is in scope and one phished laptop is one hop from the payment database.'
+    implement: 'Put payment services in their own network segment or cloud account. Allow only named flows in, deny by default, and route admin access through a bastion with MFA.'
+    verify: 'From a host in the corporate segment, attempt TCP connections to the payment database and service ports. All must fail. Review the firewall or security group rules for any any/any entries.'
+    refs: ['PCI DSS v4.0.1 Req 1.3, 11.4.5']
+  - id: ARC-04
+    title: 'Separate the money movement service from customer facing apps'
+    severity: high
+    scope: any
+    rationale: 'If the web app can call the provider API with full rights, any RCE or SSRF in the web app becomes a payout bug.'
+    implement: 'Only a small internal payments service holds provider credentials. Front ends call it with a narrow API (create intent, get status). Refunds and payouts need a separate authenticated path.'
+    verify: 'grep the web and mobile backend repos and their secret stores for provider secret keys. Only the payments service should have them.'
+  - id: ARC-05
+    title: 'Threat model every new payment flow before build'
+    severity: high
+    scope: any
+    rationale: 'Most payment losses come from logic flaws in the flow itself (refund paths, retries, partial captures), not from crypto or network bugs.'
+    implement: 'Run a design review using templates/payment-flow-review.md for new flows, new providers and new payout methods.'
+    verify: 'Pick the last three payment features shipped. Each has a completed review linked from its design doc or ticket.'
+  - id: ARC-06
+    title: 'Inventory third party payment providers and their access'
+    severity: medium
+    scope: any
+    rationale: 'Providers, fraud vendors and SDKs see payment data. You need to know which ones, under what agreement, and with which credentials.'
+    implement: 'Keep a provider register with data shared, responsibility matrix, compliance evidence (AOC date) and credential owner.'
+    verify: 'Every provider key found in the secret store maps to a register entry with an AOC or equivalent dated within 12 months.'
+    refs: ['PCI DSS v4.0.1 Req 12.8']
+
+  # Data protection
+  - id: DATA-01
+    title: 'Never store sensitive authentication data after authorization'
+    severity: critical
+    scope: card
+    rationale: 'CVV, full track data and PIN blocks are what attackers want most and you are not allowed to keep them, encrypted or not.'
+    implement: 'Do not accept CVV into any field you persist. Strip it from request logs, queues and error reports.'
+    verify: 'Search databases, log indices, message queue dead letter topics and error tracker events for CVV field names (cvv, cvc, cvv2, security_code). Zero stored values.'
+    refs: ['PCI DSS v4.0.1 Req 3.3.1']
+  - id: DATA-02
+    title: 'Render stored PAN unreadable'
+    severity: critical
+    scope: card
+    rationale: 'If you must store PAN, a database dump must not give an attacker usable card numbers.'
+    implement: 'Prefer provider tokens. Otherwise use strong encryption with keys managed outside the database, or keyed hashes for lookup. Disk or volume encryption alone does not meet this for most systems.'
+    verify: 'Query the PAN column directly as a DBA. Values are ciphertext or tokens. Confirm the decryption key is not readable by the database role.'
+    refs: ['PCI DSS v4.0.1 Req 3.5.1']
+  - id: DATA-03
+    title: 'Mask PAN on display'
+    severity: high
+    scope: card
+    rationale: 'Support screens and receipts are the most common place a full PAN leaks to people who do not need it.'
+    implement: 'Show last four by default. Show BIN plus last four only to roles with a documented need. See paysec/masking.py.'
+    verify: 'Log in as a support agent and open a customer payment. Only last four is visible. Check the API response for that screen too, not just the UI.'
+    refs: ['PCI DSS v4.0.1 Req 3.4.1']
+  - id: DATA-04
+    title: 'Use network tokens or provider tokens for stored credentials'
+    severity: medium
+    scope: card
+    rationale: 'Tokens bound to your merchant ID are useless elsewhere and often survive card reissue, which also cuts declines.'
+    implement: 'Store the provider customer and payment method IDs. Enable network tokenization if your provider supports it.'
+    verify: 'Saved card table holds provider IDs only. No column can hold 13 to 19 digit values (check schema and a sample).'
+  - id: DATA-05
+    title: 'Set retention and purge for payment data'
+    severity: medium
+    scope: any
+    rationale: 'Old transaction data with personal details is liability with no business value after legal retention ends.'
+    implement: 'Define retention per data class (transactions, KYC, disputes). Run a scheduled purge or anonymization job and log what it removed.'
+    verify: 'Query for records older than the retention period in each class. Zero rows, and the purge job log shows a run in the last cycle.'
+    refs: ['PCI DSS v4.0.1 Req 3.2.1']
+  - id: DATA-06
+    title: 'Keep payment data out of non production'
+    severity: high
+    scope: any
+    rationale: 'Staging and analytics copies have weaker access control and are a common breach source.'
+    implement: 'Use provider test mode and synthetic data in dev and staging. Mask or drop payment fields in warehouse exports.'
+    verify: 'Run the PAN scrubber pattern (paysec/masking.py luhn check) over a sample of staging DB and warehouse tables. Only known test card numbers appear.'
+    refs: ['PCI DSS v4.0.1 Req 6.5.5']
+
+  # Keys and cryptography
+  - id: KEY-01
+    title: 'Keep encryption and signing keys in a KMS or HSM'
+    severity: critical
+    scope: any
+    rationale: 'Keys in config files or env vars end up in images, crash dumps and laptops.'
+    implement: 'Use cloud KMS or an HSM for data encryption keys and signing keys. Apps call encrypt and sign APIs and never see raw key material for root keys.'
+    verify: 'List key usage in KMS audit logs for the payments service role. Search repos and images for PEM blocks and base64 key patterns. None outside test fixtures.'
+    refs: ['PCI DSS v4.0.1 Req 3.6, 3.7']
+  - id: KEY-02
+    title: 'Rotate provider API keys and webhook secrets on a schedule'
+    severity: high
+    scope: any
+    rationale: 'Long lived payment API keys leak through old CI logs, vendor tickets and former staff.'
+    implement: 'Rotate at least yearly and immediately on staff exit or suspected exposure. Support two active webhook secrets during rotation.'
+    verify: 'Provider dashboard shows key creation dates within the rotation period. Run a rotation in staging and confirm no webhook failures during overlap.'
+  - id: KEY-03
+    title: 'Use restricted provider keys per service'
+    severity: high
+    scope: any
+    rationale: 'A single secret key that can create charges, refunds and payouts gives any leak full control.'
+    implement: 'Create restricted keys with only the permissions each service needs. Keep payout and refund rights off the checkout service.'
+    verify: 'For each provider key, list its permissions in the provider dashboard and match them to the service that uses it.'
+  - id: KEY-04
+    title: 'Enforce TLS 1.2 or later on every hop carrying payment data'
+    severity: high
+    scope: any
+    rationale: 'Internal hops are where plaintext usually survives, for example between load balancer and app or app and queue.'
+    implement: 'TLS 1.2+ with modern ciphers on public endpoints and internal service calls. mTLS between payments service and its callers where practical.'
+    verify: 'Run a TLS scanner against your own public endpoints and check internal service configs. No TLS 1.0/1.1, no plaintext listeners for payment services.'
+    refs: ['PCI DSS v4.0.1 Req 4.2.1']
+  - id: KEY-05
+    title: 'Separate key custodians and use dual control for key ceremonies'
+    severity: medium
+    scope: any
+    rationale: 'One person able to export or replace a master key is a single point of failure and fraud.'
+    implement: 'Define custodians, require two people for HSM key loading or KMS key policy changes, and record ceremonies.'
+    verify: 'KMS key policy changes in the last year each show an approval from a second custodian in the change record.'
+    refs: ['PCI DSS v4.0.1 Req 3.6.1, 3.7.6']
+
+  # Payment API design
+  - id: API-01
+    title: 'Authenticate and authorize every payment API call server side'
+    severity: critical
+    scope: any
+    rationale: 'Object level authorization bugs on payment, refund and payout objects move money for the wrong user.'
+    implement: 'Look up payments by ID and owner (or merchant) together. Never trust a user ID or merchant ID from the request body.'
+    verify: 'Integration test: user A requests user B payment, refund and saved card IDs. All return 404 or 403.'
+  - id: API-02
+    title: 'Compute price and amount on the server'
+    severity: critical
+    scope: any
+    rationale: 'Any amount, discount or currency taken from the client can be edited by the client.'
+    implement: 'Client sends order or cart ID. Server computes the total from its own catalog and promotion rules and creates the payment intent with that amount.'
+    verify: 'Replay a checkout request in your own staging with the amount field changed. The charge uses the server computed amount or the request is rejected.'
+  - id: API-03
+    title: 'Require an idempotency key on every money moving POST'
+    severity: high
+    scope: any
+    rationale: 'Mobile retries, load balancer retries and double clicks create duplicate charges without it.'
+    implement: 'Require Idempotency-Key on create payment, refund and payout endpoints. See paysec/idempotency.py and examples/openapi-payments.yaml.'
+    verify: 'Send the same create payment request twice with the same key. One charge, identical responses. Send it without a key. Rejected with 400.'
+  - id: API-04
+    title: 'Step up authentication for sensitive payment actions'
+    severity: high
+    scope: any
+    rationale: 'Session theft should not be enough to add a payee, change payout bank details or move a large amount.'
+    implement: 'Require re-authentication or a second factor for adding beneficiaries, changing payout accounts, and transfers above a risk threshold. Apply SCA / 3DS where your region requires it.'
+    verify: 'With a valid session only, try to add a beneficiary and change payout details. Both demand step up.'
+  - id: API-05
+    title: 'Rate limit and cap payment endpoints per account and per instrument'
+    severity: high
+    scope: any
+    rationale: 'Card testing and wallet abuse run thousands of small attempts. Limits per IP alone are easy to spread out.'
+    implement: 'Limit attempts per account, per card fingerprint, per device and per IP. Add daily value caps per account tier.'
+    verify: 'In staging, run 50 failed authorizations against one account. Further attempts are blocked and an alert fires.'
+  - id: API-06
+    title: 'Validate amounts and currencies strictly'
+    severity: high
+    scope: any
+    rationale: 'Negative amounts, float rounding, extra decimals and unexpected currencies turn into credits, rounding leaks or wrong charges.'
+    implement: 'Accept amounts as strings, parse to integer minor units against an allow listed currency table, reject zero and negative. See paysec/money.py.'
+    verify: 'Run the test vectors from tests/test_money.py against your API: -5, 0, 1e3, 10.001 USD, 1.5 JPY, unknown currency. All rejected.'
+  - id: API-07
+    title: 'Return generic decline reasons to clients'
+    severity: medium
+    scope: card
+    rationale: 'Detailed decline codes (wrong CVV vs insufficient funds) help card testers validate stolen cards.'
+    implement: 'Map issuer decline codes to a small set of customer messages. Keep detailed codes in server logs only.'
+    verify: 'Trigger provider test cards for incorrect CVC and insufficient funds. Client response text is the same generic message.'
+
+  # Transaction integrity
+  - id: TXN-01
+    title: 'Store money as integer minor units with currency'
+    severity: high
+    scope: any
+    rationale: 'Floats lose cents. Missing currency lets 100 JPY become 100 USD.'
+    implement: 'Use integer minor units (or fixed point Decimal) plus ISO 4217 currency in every table, message and API.'
+    verify: 'Schema review: no float, double or real columns hold amounts. Every amount column has a sibling currency column or a fixed currency documented.'
+  - id: TXN-02
+    title: 'Round once, at a defined point, with a defined rule'
+    severity: medium
+    scope: any
+    rationale: 'Rounding at every step in FX or fee splits leaks value and makes reconciliation fail by small amounts.'
+    implement: 'Carry full precision through the calculation and round once with a documented mode (half even is common). Allocate remainders explicitly in splits.'
+    verify: 'Unit tests cover FX and split cases with known expected outputs (see tests/test_money.py test_convert_rounds_once_half_even).'
+  - id: TXN-03
+    title: 'Scope idempotency keys per client and bind them to the request'
+    severity: high
+    scope: any
+    rationale: 'A global key space lets one client replay or block another. A key without a request fingerprint lets a retry change the amount.'
+    implement: 'Store key with client ID and a hash of method, path and canonical body. Reject reuse with a different body.'
+    verify: 'Send the same key from two clients (both succeed separately) and the same key with a changed amount (422).'
+  - id: TXN-04
+    title: 'Block concurrent duplicates, not only sequential ones'
+    severity: high
+    scope: any
+    rationale: 'Two retries that arrive within milliseconds both miss a check then insert pattern and both charge.'
+    implement: 'Insert the idempotency record (or a unique constraint) before calling the provider. A second request with an in flight key gets 409.'
+    verify: 'Fire 20 parallel identical requests with one key in staging. Exactly one provider call is made.'
+  - id: TXN-05
+    title: 'Enforce payment state transitions with an explicit table'
+    severity: high
+    scope: any
+    rationale: 'Refund before capture, double capture and refunds over the captured amount are logic bugs that cost real money.'
+    implement: 'Define allowed transitions in one place and reject anything else. Track captured and refunded totals. See paysec/state.py.'
+    verify: 'Tests cover refund before capture, double capture, over refund and transitions out of terminal states. All rejected.'
+  - id: TXN-06
+    title: 'Use row locks or conditional updates on balances'
+    severity: critical
+    scope: wallet
+    rationale: 'Read, check, write on a wallet balance without a lock is a classic double spend race.'
+    implement: 'Use SELECT ... FOR UPDATE, a conditional UPDATE (SET balance = balance - x WHERE balance >= x), or a ledger with a non negative constraint.'
+    verify: 'Run 50 parallel withdrawals of the full balance in staging. Exactly one succeeds and the balance never goes negative.'
+  - id: TXN-07
+    title: 'Handle provider timeouts as unknown, not failed'
+    severity: high
+    scope: any
+    rationale: 'Treating a timeout as failure then retrying with a new reference double charges. Treating it as success ships unpaid orders.'
+    implement: 'Mark the payment pending, reuse the same provider idempotency key on retry, and resolve by querying the provider or waiting for the webhook.'
+    verify: 'Inject a timeout after the provider call in staging. The payment ends pending, then resolves to the provider state with one charge.'
+  - id: TXN-08
+    title: 'Require maker checker for manual payouts and adjustments'
+    severity: high
+    scope: any
+    rationale: 'Back office credit adjustments and manual payouts are a common insider fraud path.'
+    implement: 'Manual adjustments and payouts need a second approver who is not the requester, with limits per role.'
+    verify: 'As one operator, create and try to approve your own adjustment. Blocked. Audit log shows both identities on approved items.'
+
+  # Webhooks and callbacks
+  - id: HOOK-01
+    title: 'Verify webhook signatures over the raw body'
+    severity: critical
+    scope: any
+    rationale: 'An unauthenticated webhook endpoint lets anyone mark orders paid.'
+    implement: 'Verify the provider HMAC or signature over the exact raw bytes before parsing JSON. Use constant time compare. See paysec/webhook.py.'
+    verify: 'POST a correctly shaped event with no signature and one with a wrong signature to your staging endpoint. Both return 400 and change nothing.'
+  - id: HOOK-02
+    title: 'Enforce a timestamp tolerance on signed webhooks'
+    severity: high
+    scope: any
+    rationale: 'A valid signed event captured once can be replayed forever without a time window.'
+    implement: 'Reject events whose signed timestamp is outside a short window (five minutes is a common default). Keep server clocks synced with NTP.'
+    verify: 'Replay a captured staging event after the window. Rejected.'
+  - id: HOOK-03
+    title: 'Deduplicate webhook events by event ID'
+    severity: high
+    scope: any
+    rationale: 'Providers retry delivery. Without dedupe one payment can credit a wallet twice.'
+    implement: 'Store processed event IDs with a unique constraint and skip duplicates, inside the same transaction as the side effect.'
+    verify: 'Deliver the same event twice from the provider dashboard or CLI. One side effect.'
+  - id: HOOK-04
+    title: 'Support webhook secret rotation without downtime'
+    severity: medium
+    scope: any
+    rationale: 'If rotation means an outage, teams stop rotating.'
+    implement: 'Accept a list of active secrets. Add new, deploy, switch at provider, remove old.'
+    verify: 'Rotate in staging while sending test events. No delivery failures.'
+  - id: HOOK-05
+    title: 'Confirm money state with the provider API before acting'
+    severity: high
+    scope: any
+    rationale: 'Webhook payloads can be out of order, partial or from a misconfigured test account.'
+    implement: 'On payment events, fetch the payment from the provider by ID with your server key and act on that state. Check the account or livemode flag matches.'
+    verify: 'Send a signed test mode event to production config in staging. It is ignored. Code review shows a provider fetch before fulfilment.'
+  - id: HOOK-06
+    title: 'Treat redirect and return URLs as untrusted'
+    severity: critical
+    scope: any
+    rationale: 'The browser return from a hosted page or bank redirect is user controlled. Marking orders paid on ?status=success is free goods.'
+    implement: 'Use the return URL only to show a waiting page. Fulfil only after a verified webhook or server side status query.'
+    verify: 'In staging, hit the success return URL for an unpaid order. Order stays unpaid.'
+
+  # Fraud and abuse
+  - id: FRD-01
+    title: 'Detect card testing patterns'
+    severity: high
+    scope: card
+    rationale: 'Card testing burns provider fees, raises dispute ratios and can get a merchant account frozen.'
+    implement: 'Alert on spikes of small authorizations, high decline ratio per account or device, and many cards per device or IP. Add CAPTCHA or block on trigger.'
+    verify: 'Run the MON queries in guides/09-monitoring-and-fraud.md against a replay of a staging test burst. Alert fires within your target time.'
+  - id: FRD-02
+    title: 'Protect payout and beneficiary changes'
+    severity: critical
+    scope: any
+    rationale: 'Account takeover followed by a payout account change is the fastest way to steal a merchant or wallet balance.'
+    implement: 'Step up auth, notify the old contact channels, and hold payouts to new beneficiaries for a cooling period.'
+    verify: 'Change payout details on a test merchant. Email and SMS go to the old contacts and the next payout is held for the configured period.'
+  - id: FRD-03
+    title: 'Limit refund abuse'
+    severity: medium
+    scope: any
+    rationale: 'Refunds to a different instrument than the original charge are a known money laundering and fraud pattern.'
+    implement: 'Refund to the original payment method only. Cap refunds per agent per day and require approval above a threshold.'
+    verify: 'Try to refund to a different card or account through the API and back office. Rejected.'
+  - id: FRD-04
+    title: 'Tie promotions and credits to server side rules'
+    severity: medium
+    scope: any
+    rationale: 'Coupon stacking, reuse and race conditions on single use codes drain margin.'
+    implement: 'Redeem codes with a unique constraint per user and code, inside the order transaction. Enforce stacking rules on the server.'
+    verify: 'Fire parallel checkouts using a single use code. Only one order gets the discount.'
+  - id: FRD-05
+    title: 'Monitor dispute and chargeback ratios'
+    severity: medium
+    scope: card
+    rationale: 'Card scheme monitoring programs penalize high dispute ratios. Rising ratios are often the first visible sign of fraud.'
+    implement: 'Track disputes as a share of transactions by month and by product. Alert on threshold breach well below scheme limits.'
+    verify: 'Dashboard shows monthly dispute ratio with an alert threshold configured and a named owner.'
+
+  # Ledger and reconciliation
+  - id: REC-01
+    title: 'Use a double entry ledger for balances'
+    severity: high
+    scope: wallet
+    rationale: 'A single mutable balance column has no audit trail and hides bugs until money is missing.'
+    implement: 'Record every movement as a balanced journal entry. Derive balances from entries. See paysec/ledger.py.'
+    verify: 'Nightly job asserts sum of debits equals sum of credits per currency and that stored balance snapshots match derived balances.'
+  - id: REC-02
+    title: 'Make ledger entries append only'
+    severity: high
+    scope: any
+    rationale: 'Editable history lets bugs and insiders hide changes.'
+    implement: 'Revoke UPDATE and DELETE on ledger tables from application roles. Corrections are reversing entries that reference the original.'
+    verify: 'As the application DB role, attempt UPDATE on a ledger row. Permission denied.'
+  - id: REC-03
+    title: 'Reconcile daily against provider settlement reports'
+    severity: high
+    scope: any
+    rationale: 'Missing webhooks, partial captures and fee changes show up only when you compare with what the provider actually settled.'
+    implement: 'Import settlement files daily and match by provider reference and amount. Every break becomes a ticket with an owner.'
+    verify: 'Last 30 days of reconciliation runs exist, and open breaks older than 5 days are listed with owners.'
+  - id: REC-04
+    title: 'Restrict who can edit reconciliation matches'
+    severity: medium
+    scope: any
+    rationale: 'Manually force matching a break can hide theft.'
+    implement: 'Manual matches need a reason code and a second approver. Report them weekly.'
+    verify: 'Weekly manual match report exists and each entry has two identities.'
+
+  # Monitoring and response
+  - id: MON-01
+    title: 'Log payment security events with stable fields'
+    severity: high
+    scope: any
+    rationale: 'Investigations stall when logs lack actor, object and amount, or when each service logs differently.'
+    implement: 'Log authz failures, webhook verification failures, idempotency conflicts, refunds, payout changes and manual adjustments with actor, object ID, amount, currency and result.'
+    verify: 'Trigger each event type in staging and find it in the log platform with all fields populated.'
+    refs: ['PCI DSS v4.0.1 Req 10.2']
+  - id: MON-02
+    title: 'Scrub PAN from logs and traces'
+    severity: high
+    scope: card
+    rationale: 'Debug logging of a request body is the most common way PAN ends up in scope by accident.'
+    implement: 'Never log raw payment request bodies. Add a scrubber in the logging pipeline as a backstop. See paysec/masking.py.'
+    verify: 'Search the last 30 days of logs for Luhn valid 13 to 19 digit numbers (excluding known test cards). Zero hits.'
+  - id: MON-03
+    title: 'Watch payment page scripts for unauthorized change'
+    severity: high
+    scope: card
+    rationale: 'Web skimming injects JavaScript into checkout pages. You need to know when scripts change.'
+    implement: 'Keep an inventory of scripts on payment pages with justification, use CSP and SRI where possible, and run change detection on page content and headers.'
+    verify: 'Inventory lists every script loaded on the payment page today. Add a test script in staging and confirm detection alerts.'
+    refs: ['PCI DSS v4.0.1 Req 6.4.3, 11.6.1']
+  - id: MON-04
+    title: 'Have a payment incident runbook'
+    severity: medium
+    scope: any
+    rationale: 'Key leak, skimming or a double charge bug needs fast, rehearsed steps: revoke, pause, notify, reconcile.'
+    implement: 'Write runbooks for provider key exposure, webhook secret exposure, skimming and duplicate charge bugs, including provider and acquirer contacts.'
+    verify: 'Runbooks exist, list current contacts, and one was exercised in a tabletop in the last 12 months.'
+    refs: ['PCI DSS v4.0.1 Req 12.10']

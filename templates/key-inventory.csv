@@ -1,0 +1,3 @@
+key_name,type,location,used_by,permissions,created,last_rotated,rotation_period_days,custodians,notes
+provider-checkout-key,restricted API key,secret manager,checkout-service,create payment intents,,,365,,
+webhook-secret-psp,HMAC secret,secret manager,payments-webhook,verify only,,,365,,

@@ -1,0 +1,3 @@
+hop_id,source,destination,data_elements,protocol,encryption,stored_at_destination,retention,owner,last_reviewed
+H1,customer browser,provider hosted fields,PAN;expiry;CVV,HTTPS,TLS 1.2+,no,n/a,payments-team,
+H2,provider,payments-service,payment token;last4;brand,HTTPS webhook,TLS 1.2+ and HMAC,yes,7 years,payments-team,
